@@ -5,12 +5,15 @@ Written in [Blood](https://github.com/anomalyco/blood).
 
 ```
 > bshrink "C:\Trip 2025"
-121 photos: 424.8 MB -> 154.1 MB (64% less)
-4 photos copied as is: already small.
-Not copied, because they are not JPEG photos: 9 .mp4.
+173 photos: 795.4 MB -> 232.6 MB (71% less)
+2 photos copied as is: already small.
 Saved in C:\Trip 2025 (small)
 The originals were not touched.
 ```
+
+Those numbers are from the 177 photos over 1 MB in
+[metadata-extractor-images](https://github.com/drewnoakes/metadata-extractor-images), taken with many cameras and
+phones. Eight out of ten saved between 48% and 84%. Two could not be read, and `bshrink` said so.
 
 ## Use
 
