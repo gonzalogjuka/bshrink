@@ -38,12 +38,19 @@ priv fn run(path: str, out: str, how: How) -> u8 needs { std.sys.Fs, std.sys.Std
     }
     for p in found.problems { std.sys.Stdio.eprintln("Could not look in $p.") }
     if found.photos.is_empty() { fail Stop { why: "There are no JPEG photos (.jpg) in $path." } }
-    let outcomes = shrink_all(found.photos, how)?
+    let outcomes = shrink_all(found.photos, how, folder)?
     let failed = !found.problems.is_empty()
     for o in outcomes {
-        if o is .Failed(text) {
-            failed = true
-            std.sys.Stdio.eprintln("Could not shrink $text.")
+        match o {
+            .Failed(text) => {
+                failed = true
+                std.sys.Stdio.eprintln("Could not shrink $text.")
+            }
+            .Kept(text) => {
+                failed = true
+                std.sys.Stdio.eprintln("Could not shrink $text. It was copied as is.")
+            }
+            _ => {}
         }
     }
     std.sys.Stdio.write_out(report(outcomes, found.others, to))?
@@ -79,7 +86,7 @@ pub fn main() -> u8 {
         try {
             match parse(std.os.args()) {
                 .Help => { std.sys.Stdio.write_out(HELP)?; 0 }
-                .Version => { std.sys.Stdio.write_out("bshrink 0.1.0\n")?; 0 }
+                .Version => { std.sys.Stdio.write_out("bshrink 0.1.1\n")?; 0 }
                 .Shrink { path, out, how } => attempt(path, out, how)
                 .Ask(path) => ask(path)?
                 .MenuOn(label) => { menu_on(label)?; 0 }

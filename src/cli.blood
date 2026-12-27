@@ -79,6 +79,7 @@ pub fn report(outcomes: Vec<Outcome>, others: Map<str, u64>, to: str) -> str {
     let before: u64 = 0
     let after: u64 = 0
     let copied: u64 = 0
+    let kept: u64 = 0
     let there: u64 = 0
     let lost: u64 = 0
     for o in outcomes {
@@ -90,6 +91,7 @@ pub fn report(outcomes: Vec<Outcome>, others: Map<str, u64>, to: str) -> str {
                 if lost_extra { lost += 1 }
             }
             .Copied(_) => { copied += 1 }
+            .Kept(_) => { kept += 1 }
             .WasThere => { there += 1 }
             .Failed(_) => {}
         }
@@ -99,8 +101,9 @@ pub fn report(outcomes: Vec<Outcome>, others: Map<str, u64>, to: str) -> str {
         out.push("${photos(smaller)}: ${show_size(before)} -> ${show_size(after)} (${100 - (after * 100 + before / 2) / before}% less)\n")
     }
     if copied > 0 { out.push("${photos(copied)} copied as is: already small.\n") }
+    if kept > 0 { out.push("${photos(kept)} copied as is: could not be shrunk, see above.\n") }
     if there > 0 { out.push("${photos(there)} skipped: the small copy was already there.\n") }
-    if lost > 0 { out.push("${photos(lost)} had a video, HDR layer or preview from the camera. The small copy only has the photo.\n") }
+    if lost > 0 { out.push("${photos(lost)} had a video, HDR layer or second picture inside. The small copy only has the photo.\n") }
     let total: u64 = 0
     let kinds = ""
     others.for_each { kind, n =>
@@ -109,6 +112,6 @@ pub fn report(outcomes: Vec<Outcome>, others: Map<str, u64>, to: str) -> str {
         kinds.push("$n ${if kind.is_empty() { "without extension" } else { kind }}")
     }
     if total > 0 { out.push("Not copied, because they are not JPEG photos: $kinds.\n") }
-    if smaller + copied > 0 { out.push("Saved in $to\nThe originals were not touched.\n") }
+    if smaller + copied + kept > 0 { out.push("Saved in $to\nThe originals were not touched.\n") }
     out
 }

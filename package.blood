@@ -1,7 +1,7 @@
 /// `bshrink`: make photos take less space without losing their date, place or colors.
 Package {
     name: "bshrink"
-    version: "0.1.0"
+    version: "0.1.1"
     toolchain: "0.0.25"
     src: "src"
     entry: "bshrink.main"

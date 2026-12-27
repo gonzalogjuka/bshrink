@@ -48,9 +48,10 @@ test "fit keeps the shape and never makes it bigger" {
 test "the summary" {
     let others: Map<str, u64> = Map.new()
     others.insert(".mp4", 2)
-    let text = report([.Smaller { before: 4_000_000, after: 1_000_000, lost_extra: true }, .Copied(5), .WasThere, .Failed("x")], others, "C:\\b")
+    let text = report([.Smaller { before: 4_000_000, after: 1_000_000, lost_extra: true }, .Copied(5), .WasThere, .Failed("x"), .Kept("y")], others, "C:\\b")
     assert text.contains("1 photo: 4.0 MB -> 1.0 MB (75% less)")
     assert text.contains("1 photo copied as is")
+    assert text.contains("1 photo copied as is: could not be shrunk")
     assert text.contains("2 .mp4")
     assert text.contains("HDR")
 }
@@ -132,4 +133,34 @@ test "details of the photo are kept, and promises that no longer hold are not" {
     let more = details(jpeg)
     assert more.segments == good.segments
     assert more.has_extra
+}
+
+test "a plain JPEG that says its range wrong is read all the same" {
+    let state: u64 = 1
+    let photo = picture(40, 24, mut state)
+    let jpeg = try { image.jpeg_encode(photo, 98)? } catch { _ => { assert false; return } }
+    assert details(jpeg).bad_range == 0
+    let at: u64 = 2
+    while jpeg[at + 1] != 0xDA { at += 2 + ((jpeg[at + 2].to_u64() << 8) | jpeg[at + 3].to_u64()) }
+    let good = try { shrink(jpeg, How { quality: 40 })? } catch { _ => { assert false; return } }
+    assert !good.bytes.is_empty()
+    jpeg[at + 12] = 0
+    assert details(jpeg).bad_range == at + 11
+    let same = try { shrink(jpeg, How { quality: 40 })? } catch { _ => { assert false; return } }
+    assert same.bytes == good.bytes
+}
+
+test "another picture or a video after the photo is noticed" {
+    let state: u64 = 2
+    let photo = picture(40, 24, mut state)
+    let one = try { image.jpeg_encode(photo, 90)? } catch { _ => { assert false; return } }
+    assert !details(one).has_extra
+    let padded = one.clone()
+    padded.push_bytes(std.bytes.of_str("\0\0\0\0SEFT some notes"))
+    assert !details(padded).has_extra
+    let video = padded.clone()
+    video.push_bytes(std.bytes.of_str("\0\0\0\u{18}ftypmp42"))
+    assert details(video).has_extra
+    padded.push_bytes(one)
+    assert details(padded).has_extra
 }

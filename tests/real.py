@@ -56,7 +56,12 @@ try:
     chk('damaged photos are reported, the rest go on', c == 1 and all(n in o for n in ('cut.jpg', 'text.jpg', 'empty.jpg')) and o.count('Could not') == 3, o)
     chk('says what it left out', '1 .heic' in o and '1 .mp4' in o and '1 .png' in o, o)
     chk('originals untouched', before == tree(P('Trip 2019')))
-    chk('nothing else is written', not glob.glob(glob.escape(S) + '/**/*.part', recursive=True) and not os.path.exists(s('cut.jpg')))
+    chk('no drafts are left', not glob.glob(glob.escape(S) + '/**/*.part', recursive=True))
+    whole_copy = lambda n: open(T(n), 'rb').read() == open(s(n), 'rb').read() and int(os.stat(s(n)).st_mtime) == 1551675967
+    chk('damaged photos are copied, so none is missing', all(map(whole_copy, ('cut.jpg', 'text.jpg', 'empty.jpg'))) and '3 photos copied as is: could not' in o, o)
+    c, o = run(T('text.jpg')); chk('but not when it is the only one', c == 1 and 'Could not shrink' in o and not os.path.exists(T('text (small).jpg')), o)
+    whole = bytearray(open(T('small already.jpg'), 'rb').read()); k = whole.index(b'\xff\xda'); whole[k + 12] = 0; os.mkdir(P('samsung')); open(P('samsung', 'focus.jpg'), 'wb').write(whole)
+    c, o = run(P('samsung'), '--quality', '30'); chk('photos of some Samsung phones', c == 0 and '1 photo:' in o and psnr(Image.open(T('small already.jpg')), Image.open(P('samsung (small)', 'focus.jpg'))) > 33, o)
     a, b = load(t + '/rotated.jpg'), load(s('día 1', 'é', 'rotated.jpg'))
     chk('same date, place, rotation and camera', a.info['exif'] == b.info['exif'] and b.getexif()[274] == 6)
     chk('same color profile and comment', b.info['icc_profile'] == icc and b.info['comment'] == b'hello')

@@ -5,7 +5,7 @@ Written in [Blood](https://github.com/anomalyco/blood).
 
 ```
 > bshrink "C:\Trip 2025"
-173 photos: 795.4 MB -> 232.6 MB (71% less)
+174 photos: 818.3 MB -> 234.4 MB (71% less)
 2 photos copied as is: already small.
 Saved in C:\Trip 2025 (small)
 The originals were not touched.
@@ -13,7 +13,8 @@ The originals were not touched.
 
 Those numbers are from the 177 photos over 1 MB in
 [metadata-extractor-images](https://github.com/drewnoakes/metadata-extractor-images), taken with many cameras and
-phones. Eight out of ten saved between 48% and 84%. Two could not be read, and `bshrink` said so.
+phones. Eight out of ten saved between 48% and 84%. One was damaged and
+was copied without a change.
 
 ## Use
 
@@ -49,6 +50,8 @@ Exit codes: 0 done, 1 some photos could not be shrunk, 2 wrong arguments or erro
 - **The data of each photo:** date, camera, place, rotation, captions, color profile, and the date of the file.
   Remember that the place is there before you publish a photo.
 - **Photos that are already small.** If it would save less than 10%, it copies the original as it is.
+- **Every photo of a folder.** One that it can't shrink, because it is damaged or too big, is copied as it is. It
+  tells you which ones.
 
 ## What it doesn't do
 

@@ -15,6 +15,8 @@ pub struct Details {
     pub has_extra: bool = false
     /// 1 for black and white, 3 for color, 4 for print colors.
     pub planes: u8 = 0
+    /// Where a plain JPEG says which part of the detail comes next, if it says it wrong. 0 when it is right.
+    pub bad_range: u64 = 0
 }
 
 pub struct Shrunk {
@@ -40,10 +42,35 @@ priv fn begins(b: [u8], text: str) -> bool {
     b.len() >= t.len() && b[0..t.len()] == t.view_of()
 }
 
+/// Whether there is another picture or a video after the end of the photo. `at` is where its dots begin.
+priv fn more_after(jpeg: [u8], at: u64) -> bool {
+    let i = at
+    while i + 4 <= jpeg.len() {
+        if jpeg[i] != 255 {
+            i += 1
+            continue
+        }
+        let kind = jpeg[i + 1]
+        if kind == 0xD9 {
+            let rest = jpeg[i + 2..]
+            for k in 0..rest.len() {
+                if rest[k] == 0xFF && k + 2 < rest.len() && rest[k + 1] == 0xD8 && rest[k + 2] == 0xFF { return true }
+                if rest[k] == 'f' && begins(rest[k..], "ftyp") { return true }
+            }
+            return false
+        }
+        i += if kind == 255 { 1 } else if kind == 0 || (kind >= 0xD0 && kind <= 0xD7) { 2 } else {
+            2 + ((jpeg[i + 2].to_u64() << 8) | jpeg[i + 3].to_u64())
+        }
+    }
+    false
+}
+
 /// Collects the date, camera, place, rotation, captions and color profile of a JPEG.
 pub fn details(jpeg: [u8]) -> Details {
     let out = Details {}
     let at: u64 = 2
+    let plain = false
     while at + 4 <= jpeg.len() && jpeg[at] == 255 {
         let kind = jpeg[at + 1]
         // Any number of 255 may come before a marker.
@@ -52,8 +79,17 @@ pub fn details(jpeg: [u8]) -> Details {
             continue
         }
         let end = at + 2 + ((jpeg[at + 2].to_u64() << 8) | jpeg[at + 3].to_u64())
-        if end < at + 4 || end > jpeg.len() || kind == 0xDA { break }
+        if end < at + 4 || end > jpeg.len() { break }
         let body = jpeg[at + 4..end]
+        if kind == 0xDA {
+            // A plain JPEG has all the detail at once, so this can only be 0, 63, 0. Some Samsung phones write 0, 0, 0.
+            if plain && body.len() > 3 {
+                let range = body[body.len() - 3..]
+                if range[0] != 0 || range[1] != 63 || range[2] != 0 { out.bad_range = end - 3 }
+            }
+            if more_after(jpeg, end) { out.has_extra = true }
+            break
+        }
         let keep = match kind {
             0xE0 => begins(body, "JFIF\0")
             0xE1 if begins(body, "http://ns.adobe.com/xap/1.0/\0") => {
@@ -71,6 +107,7 @@ pub fn details(jpeg: [u8]) -> Details {
             0xED | 0xFE => true
             0xC0 | 0xC1 | 0xC2 => {
                 if body.len() > 5 { out.planes = body[5] }
+                plain = kind != 0xC2
                 false
             }
             _ => false
@@ -98,8 +135,15 @@ pub fn shrink(original: [u8], how: How) -> Shrunk fails { Problem } {
     let kept = details(original)
     // Print colors would change on the way to screen colors: better not to touch them.
     if kept.planes == 4 { return Shrunk {} }
+    let fixed: Vec<u8> = []
+    if kept.bad_range > 0 {
+        fixed.push_bytes(original)
+        fixed[kept.bad_range] = 0
+        fixed[kept.bad_range + 1] = 63
+        fixed[kept.bad_range + 2] = 0
+    }
     try {
-        let photo = image.decode(original, image.Caps { max_pixels: 100_000_000 })?
+        let photo = image.decode(if fixed.is_empty() { original } else { fixed.view_of() }, image.Caps { max_pixels: 100_000_000 })?
         let (w, h) = fit(photo.w, photo.h, how.max)
         let resized = w != photo.w || h != photo.h
         if resized { photo = image.resample(photo, w, h, .Lanczos)? }
