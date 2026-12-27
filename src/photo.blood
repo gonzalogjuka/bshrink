@@ -1,0 +1,119 @@
+/// One photo in memory: bytes in, fewer bytes out.
+namespace bshrink
+
+@derive(Copy)
+pub struct How {
+    pub quality: u32 = 80
+    /// The longest side, in pixels. 0 leaves the size alone.
+    pub max: u32 = 0
+}
+
+/// What goes from the original to the new photo without a change.
+pub struct Details {
+    pub segments: Vec<u8> = []
+    /// The camera added a video, an HDR layer or a second picture after the photo.
+    pub has_extra: bool = false
+    /// 1 for black and white, 3 for color, 4 for print colors.
+    pub planes: u8 = 0
+}
+
+pub struct Shrunk {
+    /// Empty when the original is already as small as it gets.
+    pub bytes: Vec<u8> = []
+    pub lost_extra: bool = false
+}
+
+@derive(Copy)
+pub enum Problem { Broken, TooBig, Unsupported }
+
+priv fn has(b: [u8], text: str) -> bool {
+    let t = std.bytes.of_str(text)
+    if b.len() < t.len() { return false }
+    for at in 0..b.len() - t.len() + 1 {
+        if b[at] == t[0] && b[at..at + t.len()] == t.view_of() { return true }
+    }
+    false
+}
+
+priv fn begins(b: [u8], text: str) -> bool {
+    let t = std.bytes.of_str(text)
+    b.len() >= t.len() && b[0..t.len()] == t.view_of()
+}
+
+/// Collects the date, camera, place, rotation, captions and color profile of a JPEG.
+pub fn details(jpeg: [u8]) -> Details {
+    let out = Details {}
+    let at: u64 = 2
+    while at + 4 <= jpeg.len() && jpeg[at] == 255 {
+        let kind = jpeg[at + 1]
+        // Any number of 255 may come before a marker.
+        if kind == 255 {
+            at += 1
+            continue
+        }
+        let end = at + 2 + ((jpeg[at + 2].to_u64() << 8) | jpeg[at + 3].to_u64())
+        if end < at + 4 || end > jpeg.len() || kind == 0xDA { break }
+        let body = jpeg[at + 4..end]
+        let keep = match kind {
+            0xE0 => begins(body, "JFIF\0")
+            0xE1 if begins(body, "http://ns.adobe.com/xap/1.0/\0") => {
+                // This text would promise a video or an HDR layer that is not there any more.
+                let promises = has(body, "MotionPhoto") || has(body, "MicroVideo") || has(body, "hdrgm")
+                if promises { out.has_extra = true }
+                !promises
+            }
+            0xE1 => begins(body, "Exif\0")
+            0xE2 => {
+                if begins(body, "MPF\0") { out.has_extra = true }
+                // A profile for gray or print colors makes no sense in the new photo.
+                begins(body, "ICC_PROFILE\0") && (body.len() < 34 || body[12] != 1 || begins(body[30..], "RGB "))
+            }
+            0xED | 0xFE => true
+            0xC0 | 0xC1 | 0xC2 => {
+                if body.len() > 5 { out.planes = body[5] }
+                false
+            }
+            _ => false
+        }
+        if keep { out.segments.push_bytes(jpeg[at..end]) }
+        at = end
+    }
+    out
+}
+
+/// The new size, with the same shape. Never bigger than before.
+pub fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
+    let long = std.num.max(w, h)
+    if max == 0 || long <= max { return (w, h) }
+    (scaled(w, max, long), scaled(h, max, long))
+}
+
+priv fn scaled(side: u32, max: u32, long: u32) -> u32 {
+    let n = (side.to_u64() * max.to_u64() + long.to_u64() / 2) / long.to_u64()
+    if n == 0 { 1 } else { n.to_u32() }
+}
+
+pub fn shrink(original: [u8], how: How) -> Shrunk fails { Problem } {
+    if original.len() < 4 || original[0] != 0xFF || original[1] != 0xD8 { fail .Broken }
+    let kept = details(original)
+    // Print colors would change on the way to screen colors: better not to touch them.
+    if kept.planes == 4 { return Shrunk {} }
+    try {
+        let photo = image.decode(original, image.Caps { max_pixels: 100_000_000 })?
+        let (w, h) = fit(photo.w, photo.h, how.max)
+        let resized = w != photo.w || h != photo.h
+        if resized { photo = image.resample(photo, w, h, .Lanczos)? }
+        // From 90 up the person wants detail: keep the color of every pixel, not of every four.
+        let plain = if how.quality >= 90 { image.jpeg_encode(photo, how.quality)? } else { image.jpeg_encode_420(photo, how.quality)? }
+        let bytes = squeeze(plain, kept.segments)?
+        // Saving a photo again always costs a little quality, so it has to be worth it.
+        let worth = if resized { bytes.len() < original.len() } else { bytes.len() * 10 <= original.len() * 9 }
+        if !worth { return Shrunk {} }
+        Shrunk { bytes, lost_extra: kept.has_extra }
+    } catch {
+        image.Error.PixelLimit { .. } => fail .TooBig
+        image.Error.Unsupported => fail .Unsupported
+        image.Error.Malformed => fail .Broken
+        BadJpeg {} => fail .Broken
+    }
+}

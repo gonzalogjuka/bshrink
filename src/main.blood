@@ -1,0 +1,103 @@
+namespace bshrink
+
+const HELP: str = """
+bshrink - make photos take less space, without losing their date, place or colors
+
+  bshrink photo.jpg             makes "photo (small).jpg" next to it
+  bshrink "C:\\Trip 2025"        makes "Trip 2025 (small)" with every photo inside
+
+  bshrink menu on               add it to the right-click menu of folders and photos
+  bshrink menu on "Other text"  the same, with your own words
+  bshrink menu off              remove it
+
+  --max 1920        also limit the longest side, in pixels
+  --quality 80      from 1 to 100. 80 looks the same to most eyes
+  --out PATH        put the result somewhere else
+
+It never changes, deletes or replaces a file that exists. Run it again to finish
+a folder that was interrupted.
+
+Exit codes: 0 done, 1 some photos could not be shrunk, 2 wrong arguments or error.
+"""
+
+priv fn run(path: str, out: str, how: How) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Stop } {
+    let from = std.sys.Fs.resolve(path)?
+    let folder = std.sys.Fs.stat(from)?.kind is .Dir
+    if !folder && !is_photo(from) { fail Stop { why: "$path is not a JPEG photo (.jpg)." } }
+    let is_root = folder_of(from).is_empty()
+    if folder && is_root && out.is_empty() { fail Stop { why: "For a whole drive, say where to put the result with --out." } }
+    let to = if out.is_empty() { small_name(from, folder) } else { absolute(out)? }
+    if folder && std.path.is_under_in(std.path.host_flavor(), to, from) {
+        fail Stop { why: "The result can't go inside the same folder. Choose another place with --out." }
+    }
+    let found = Found {}
+    if folder {
+        found = collect(from, to)
+    } else {
+        found.photos.push(Photo { from: from.clone(), to: to.clone(), size: 0 })
+    }
+    for p in found.problems { std.sys.Stdio.eprintln("Could not look in $p.") }
+    if found.photos.is_empty() { fail Stop { why: "There are no JPEG photos (.jpg) in $path." } }
+    let outcomes = shrink_all(found.photos, how)?
+    let failed = !found.problems.is_empty()
+    for o in outcomes {
+        if o is .Failed(text) {
+            failed = true
+            std.sys.Stdio.eprintln("Could not shrink $text.")
+        }
+    }
+    std.sys.Stdio.write_out(report(outcomes, found.others, to))?
+    if failed { 1 } else { 0 }
+}
+
+/// Like run, but says what went wrong.
+priv fn attempt(path: str, out: str, how: How) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try { run(path, out, how)? } catch {
+        Stop { why: text } => {
+            std.sys.Stdio.eprintln(text)
+            2
+        }
+        std.sys.IoError { kind, path: place } => {
+            std.sys.Stdio.eprintln("$place: ${why(kind)}.")
+            2
+        }
+    }
+}
+
+/// Run from the right-click menu, in a window of its own that would vanish with the answer.
+priv fn ask(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$path\n\n")?
+    let code = attempt(path, "", How {})
+    std.sys.Stdio.write_out("\nPress Enter to close this window.")?
+    let typed = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut typed)?
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            match parse(std.os.args()) {
+                .Help => { std.sys.Stdio.write_out(HELP)?; 0 }
+                .Version => { std.sys.Stdio.write_out("bshrink 0.1.0\n")?; 0 }
+                .Shrink { path, out, how } => attempt(path, out, how)
+                .Ask(path) => ask(path)?
+                .MenuOn(label) => { menu_on(label)?; 0 }
+                .MenuOff => { menu_off()?; 0 }
+                .Wrong(text) => {
+                    std.sys.Stdio.eprintln("$text\nRun 'bshrink --help' to see how it works.")
+                    2
+                }
+            }
+        } catch {
+            Stop { why: text } => {
+                std.sys.Stdio.eprintln(text)
+                2
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${why(kind)}.")
+                2
+            }
+        }
+    }
+}

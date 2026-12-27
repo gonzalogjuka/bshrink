@@ -1,0 +1,14 @@
+/// `bshrink`: make photos take less space without losing their date, place or colors.
+Package {
+    name: "bshrink"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "bshrink.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["GetModuleFileNameW", "RegSetKeyValueW", "RegDeleteTreeW"]
+        windows: Link { libs: ["kernel32", "advapi32"] }
+    }
+    deps: [Dep { name: "image", source: .Blood }]
+}

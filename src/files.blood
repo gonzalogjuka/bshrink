@@ -1,0 +1,160 @@
+/// Photos on disk. The originals are only read, and nothing that exists is ever replaced.
+namespace bshrink
+
+pub struct Photo { pub from: str, pub to: str, pub size: u64 }
+
+pub struct Found {
+    pub photos: Vec<Photo> = []
+    /// How many files of each other kind there are.
+    pub others: Map<str, u64> = Map.new()
+    pub problems: Vec<str> = []
+}
+
+pub enum Outcome {
+    Smaller { before: u64, after: u64, lost_extra: bool }
+    Copied(u64)
+    WasThere
+    Failed(str)
+}
+
+// `std.path.join` and `parent` always use "/". These use the separator of this system.
+
+pub fn inside(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }
+
+/// Empty for a whole drive.
+pub fn folder_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// The full path of something that may not exist yet.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.path.host_flavor()
+    let full = if std.path.is_abs_in(f, path) { path.clone() } else { inside(std.sys.Fs.resolve(".")?, path) }
+    std.path.normalize_in(f, full)
+}
+
+pub fn ending(name: str) -> str {
+    let last = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { last = i } }
+    let tail: str = name[last..].clone()
+    std.text.ascii_lower_str(tail)
+}
+
+pub fn is_photo(name: str) -> bool {
+    match ending(name) {
+        ".jpg" | ".jpeg" | ".jpe" | ".jfif" => true
+        _ => false
+    }
+}
+
+/// "C:\Trip" gives "C:\Trip (small)", and "C:\a.jpg" gives "C:\a (small).jpg".
+pub fn small_name(path: str, is_folder: bool) -> str {
+    let e = if is_folder { "" } else { ending(path) }
+    let stem = path.len() - e.len()
+    "${path[0..stem]} (small)${path[stem..]}"
+}
+
+/// Every photo below `from`, and where its small copy goes.
+pub fn collect(from: str, to: str) -> Found needs { std.sys.Fs } {
+    let out = Found {}
+    let folders: Vec<(str, str)> = [(from.clone(), to.clone())]
+    while !folders.is_empty() {
+        let (here, there) = folders.pop() ?? ("", "")
+        let entries = try { std.sys.Fs.list(here)? } catch {
+            std.sys.IoError { kind, .. } => {
+                out.problems.push("$here: ${why(kind)}")
+                continue
+            }
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            let full = inside(here, e.name)
+            match e.kind {
+                .Dir => { folders.push((full, inside(there, e.name))) }
+                .File if is_photo(e.name) => {
+                    // If it can't be read, shrinking it will say why.
+                    let size = try { std.sys.Fs.stat(full)?.len } catch { std.sys.IoError { .. } => 0 }
+                    out.photos.push(Photo { from: full, to: inside(there, e.name), size })
+                }
+                .File => {
+                    let kind = ending(e.name)
+                    let n = out.others.lookup(kind) ?? 0
+                    out.others.insert(kind, n + 1)
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn why(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "it does not exist"
+        .Denied => "access denied"
+        .Other { code } => "error $code"
+        k => "$k"
+    }
+}
+
+priv fn save(p: Photo, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A half-written photo never has the final name, not even if the power goes out.
+    let draft = "${p.to}.part"
+    errdefer { let _ = try std.sys.Fs.remove(draft) }
+    std.sys.Fs.write(draft, bytes)?
+    let taken = std.sys.Fs.stat(p.from)?.modified
+    std.sys.Fs.set_times(draft, .Omit, .At { value: taken })?
+    std.sys.Fs.rename(draft, p.to)?
+}
+
+pub fn shrink_file(p: Photo, how: How) -> Outcome needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(p.to)? { return .WasThere }
+        let original = std.sys.Fs.read(p.from)?
+        let before = original.len()
+        let small = shrink(original, how)?
+        if small.bytes.is_empty() {
+            save(p, original)?
+            return .Copied(before)
+        }
+        let after = small.bytes.len()
+        save(p, small.bytes)?
+        .Smaller { before, after, lost_extra: small.lost_extra }
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed("${p.from}: ${why(kind)}")
+        Problem.Broken => .Failed("${p.from}: it is damaged, or not really a JPEG")
+        Problem.TooBig => .Failed("${p.from}: it has more than 67 megapixels")
+        Problem.Unsupported => .Failed("${p.from}: this kind of JPEG is not supported")
+    }
+}
+
+/// Makes the folders first, so that several photos can be saved at once.
+priv fn make_folders(photos: [Photo]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: Set<str> = Set.new()
+    for p in photos {
+        let folder = folder_of(p.to)
+        if !folder.is_empty() && done.insert(folder.clone()) { std.sys.Fs.make_dir_all(folder)? }
+    }
+}
+
+const BIG: u64 = 8_000_000
+
+pub fn shrink_all(photos: Vec<Photo>, how: How) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    make_folders(photos)?
+    let out: Vec<Outcome> = []
+    let cores = std.tasks.Tasks.width()
+    // Big photos can need half a gigabyte each while they are open: fewer at a time.
+    for big in [false, true] {
+        let turn: Vec<Photo> = []
+        for p in photos { if (p.size > BIG) == big { turn.push(p.clone()) } }
+        let at_once = std.num.min(if big { 3 } else { 8 }, std.num.max(1, cores - 1))
+        let start: u64 = 0
+        while start < turn.len() {
+            let n = std.num.min(100, turn.len() - start)
+            let part = turn.view_of()[start..start + n]
+            let done = std.tasks.for_n_bounded(n, at_once) { i => shrink_file(part[i], how) }
+            for o in move done { out.push(move o) }
+            start += n
+            if photos.len() > 100 { std.sys.Stdio.eprintln("${out.len()} of ${photos.len()}...") }
+        }
+    }
+    out
+}

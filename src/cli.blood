@@ -1,0 +1,114 @@
+/// Arguments in, text out.
+namespace bshrink
+
+pub enum Command {
+    Help
+    Version
+    Shrink { path: str, out: str, how: How }
+    /// What the right-click menu runs: the window waits before it goes away.
+    Ask(str)
+    MenuOn(str)
+    MenuOff
+    Wrong(str)
+}
+
+priv fn number(text: str, from: u64, to: u64) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n < from || n > to { .None } else { .Some(n.to_u32()) }
+}
+
+pub fn parse(args: Vec<str>) -> Command {
+    let how = How {}
+    let out = ""
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-h" | "--help" | "help" => { return .Help }
+            "--version" => { return .Version }
+            "--quality" | "--max" | "--out" => {
+                if i == args.len() { return .Wrong("$a needs a value.") }
+                let value = args[i].clone()
+                i += 1
+                if a == "--quality" {
+                    let .Some(n) = number(value, 1, 100) else { return .Wrong("--quality goes from 1 to 100.") }
+                    how.quality = n
+                } else if a == "--max" {
+                    let .Some(n) = number(value, 16, 65_535) else { return .Wrong("--max is the longest side in pixels, such as 1920.") }
+                    how.max = n
+                } else { out = clean(value) }
+            }
+            _ if a.starts_with("-") => { return .Wrong("Unknown option $a.") }
+            _ => { words.push(a) }
+        }
+    }
+    if args.is_empty() { return .Help }
+    if words.is_empty() { return .Wrong("Say which photo or folder.") }
+    if words[0] == "menu" {
+        if args.len() == 2 && words.len() == 2 && words[1] == "on" { return .MenuOn("Make photos take less space") }
+        if args.len() == 3 && words.len() == 3 && words[1] == "on" && !words[2].is_empty() { return .MenuOn(words[2].clone()) }
+        if args.len() == 2 && words.len() == 2 && words[1] == "off" { return .MenuOff }
+        return .Wrong("Use 'bshrink menu on' or 'bshrink menu off'. For a folder called menu, write .\\menu.")
+    }
+    if words[0] == "ask" && args.len() == 2 && words.len() == 2 { return .Ask(clean(words[1])) }
+    if words.len() > 1 { return .Wrong("Give one photo or folder. If its name has spaces, put it in quotes.") }
+    let path = clean(words[0])
+    if path.is_empty() { return .Wrong("Say which photo or folder.") }
+    .Shrink { path, out, how }
+}
+
+/// "C:\my photos\" reaches us as C:\my photos" because \" means a quote.
+priv fn clean(path: str) -> str {
+    if path.ends_with("\"") { path[0..path.len() - 1].clone() } else { path.clone() }
+}
+
+pub fn show_size(n: u64) -> str {
+    if n < 1_000 { return "$n bytes" }
+    if n < 1_000_000 { return "${(n + 500) / 1_000} KB" }
+    let unit: u64 = if n < 1_000_000_000 { 1_000_000 } else { 1_000_000_000 }
+    let tenths = (n + unit / 20) / (unit / 10)
+    "${tenths / 10}.${tenths % 10} ${if unit == 1_000_000 { "MB" } else { "GB" }}"
+}
+
+priv fn photos(n: u64) -> str { if n == 1 { "1 photo" } else { "$n photos" } }
+
+pub fn report(outcomes: Vec<Outcome>, others: Map<str, u64>, to: str) -> str {
+    let smaller: u64 = 0
+    let before: u64 = 0
+    let after: u64 = 0
+    let copied: u64 = 0
+    let there: u64 = 0
+    let lost: u64 = 0
+    for o in outcomes {
+        match o {
+            .Smaller { before: b, after: a, lost_extra } => {
+                smaller += 1
+                before += b
+                after += a
+                if lost_extra { lost += 1 }
+            }
+            .Copied(_) => { copied += 1 }
+            .WasThere => { there += 1 }
+            .Failed(_) => {}
+        }
+    }
+    let out = ""
+    if smaller > 0 {
+        out.push("${photos(smaller)}: ${show_size(before)} -> ${show_size(after)} (${100 - (after * 100 + before / 2) / before}% less)\n")
+    }
+    if copied > 0 { out.push("${photos(copied)} copied as is: already small.\n") }
+    if there > 0 { out.push("${photos(there)} skipped: the small copy was already there.\n") }
+    if lost > 0 { out.push("${photos(lost)} had a video, HDR layer or preview from the camera. The small copy only has the photo.\n") }
+    let total: u64 = 0
+    let kinds = ""
+    others.for_each { kind, n =>
+        total += n
+        if !kinds.is_empty() { kinds.push(", ") }
+        kinds.push("$n ${if kind.is_empty() { "without extension" } else { kind }}")
+    }
+    if total > 0 { out.push("Not copied, because they are not JPEG photos: $kinds.\n") }
+    if smaller + copied > 0 { out.push("Saved in $to\nThe originals were not touched.\n") }
+    out
+}

@@ -1,0 +1,135 @@
+namespace bshrink
+
+test "arguments" {
+    let .Shrink { path, out, how } = parse(["a b.jpg"]) else { assert false; return }
+    assert path == "a b.jpg" && out.is_empty() && how.quality == 80 && how.max == 0
+    let .Shrink { path: p, out: o, how: h } = parse(["--max", "1920", "C:\\my photos\"", "--quality", "70", "--out", "D:\\x"]) else { assert false; return }
+    assert p == "C:\\my photos" && o == "D:\\x" && h.quality == 70 && h.max == 1920
+    assert parse([]) is .Help
+    for bad in ["--quality 0 a", "--quality 101 a", "--max x a", "a --max", "a b", "--replace a", "--max 9"] {
+        assert parse(bad.split(" ")) is .Wrong(_)
+    }
+}
+
+test "the right-click menu" {
+    assert parse(["menu", "on"]) is .MenuOn("Make photos take less space")
+    assert parse(["menu", "on", "Achicar fotos ñ"]) is .MenuOn("Achicar fotos ñ")
+    assert parse(["menu", "off"]) is .MenuOff
+    assert parse(["ask", "C:\\a b"]) is .Ask("C:\\a b")
+    for bad in ["menu", "menu off x", "menu on x y", "menu on --max 100", "ask", "ask a b"] {
+        assert !(parse(bad.split(" ")) is .MenuOn(_)) && !(parse(bad.split(" ")) is .Ask(_)) && !(parse(bad.split(" ")) is .MenuOff)
+    }
+    assert command_for("C:\\x\\bshrink.exe") == "\"C:\\x\\bshrink.exe\" ask \"%1\""
+    assert text_of(wide("día 😀")) == "día 😀"
+}
+
+test "names" {
+    assert small_name("C:\\Trip.2025", true) == "C:\\Trip.2025 (small)"
+    assert small_name("C:\\a.b.JPG", false) == "C:\\a.b (small).JPG"
+    assert is_photo("X.JPeG") && is_photo("a.jpg")
+    assert !is_photo("jpg") && !is_photo("a.jpg.part") && !is_photo("a.heic")
+}
+
+test "sizes for people" {
+    assert show_size(999) == "999 bytes"
+    assert show_size(45_600) == "46 KB"
+    assert show_size(1_250_000) == "1.3 MB"
+    assert show_size(2_000_000_000) == "2.0 GB"
+}
+
+test "fit keeps the shape and never makes it bigger" {
+    assert fit(4000, 3000, 2000) == (2000, 1500)
+    assert fit(3000, 4000, 2000) == (1500, 2000)
+    assert fit(800, 600, 2000) == (800, 600)
+    assert fit(800, 600, 0) == (800, 600)
+    assert fit(10_000, 1, 100) == (100, 1)
+}
+
+test "the summary" {
+    let others: Map<str, u64> = Map.new()
+    others.insert(".mp4", 2)
+    let text = report([.Smaller { before: 4_000_000, after: 1_000_000, lost_extra: true }, .Copied(5), .WasThere, .Failed("x")], others, "C:\\b")
+    assert text.contains("1 photo: 4.0 MB -> 1.0 MB (75% less)")
+    assert text.contains("1 photo copied as is")
+    assert text.contains("2 .mp4")
+    assert text.contains("HDR")
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    state >> 33
+}
+
+/// Noise, flat areas and slopes, to reach every kind of code.
+priv fn picture(w: u32, h: u32, mut state: u64) -> image.Image {
+    let pixels: Vec<u8> = []
+    let kind = next(mut state) % 3
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3u32 {
+                pixels.push(match kind {
+                    0 => (next(mut state) & 255).to_u8()
+                    1 => if (x / 20 + y / 20 + c) % 2 == 0 { 250 } else { 3 }
+                    _ => ((x * (c + 1) + y * 2) & 255).to_u8()
+                })
+            }
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+test "squeezing does not change one pixel" (seed: u64) {
+    let state = seed
+    for _ in 0..3 {
+        let photo = picture((next(mut state) % 50).to_u32() + 1, (next(mut state) % 50).to_u32() + 1, mut state)
+        for quality in [1u32, 60, 80, 100] {
+            for plain in [image.jpeg_encode(photo, quality)?, image.jpeg_encode_420(photo, quality)?] {
+                let small = squeeze(plain, [])?
+                let a = image.decode(plain, image.Caps.default())?
+                let b = image.decode(small, image.Caps.default())?
+                assert a.w == b.w && a.h == b.h && a.pixels == b.pixels
+            }
+        }
+    }
+}
+
+test "damaged data never stops the program" (seed: u64) {
+    let state = seed
+    let photo = picture(40, 30, mut state)
+    let plain = image.jpeg_encode_420(photo, 80)?
+    for _ in 0..40 {
+        let bad = plain.clone()
+        for _ in 0..next(mut state) % 4 + 1 { bad[next(mut state) % bad.len()] = (next(mut state) & 255).to_u8() }
+        let cut = next(mut state) % bad.len()
+        let _ = try squeeze(bad, [])
+        let _ = try squeeze(bad.view_of()[0..cut], [])
+        let _ = details(bad.view_of()[0..cut])
+        let _ = try shrink(bad, How {})
+    }
+}
+
+priv fn segment(mut out: Vec<u8>, kind: u8, body: str) {
+    let b = std.bytes.of_str(body)
+    out.push(255)
+    out.push(kind)
+    out.push(((b.len() + 2) >> 8).to_u8())
+    out.push(((b.len() + 2) & 255).to_u8())
+    out.push_bytes(b)
+}
+
+test "details of the photo are kept, and promises that no longer hold are not" {
+    let jpeg: Vec<u8> = [0xFF, 0xD8]
+    segment(mut jpeg, 0xE1, "Exif\0\0date")
+    segment(mut jpeg, 0xE1, "http://ns.adobe.com/xap/1.0/\0<rating/>")
+    segment(mut jpeg, 0xEE, "Adobe")
+    let good = details(jpeg)
+    assert good.segments.len() == jpeg.len() - 2 - 9
+    assert !good.has_extra
+    segment(mut jpeg, 0xE1, "http://ns.adobe.com/xap/1.0/\0MotionPhoto=1")
+    segment(mut jpeg, 0xE2, "MPF\0xx")
+    let more = details(jpeg)
+    assert more.segments == good.segments
+    assert more.has_extra
+}

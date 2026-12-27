@@ -1,0 +1,419 @@
+/// Rewrites a JPEG so that it takes less space with exactly the same pixels.
+///
+/// `image.jpeg_encode` writes baseline JPEG with the example code tables of the standard. Here the
+/// same coefficients are written again as a progressive JPEG, with tables made for each part of
+/// this photo. It only has to read what that encoder writes, not every JPEG in the world.
+namespace bshrink
+
+@derive(Copy)
+pub struct BadJpeg {}
+
+/// One of the three planes: brightness and two of color.
+priv struct Plane {
+    /// Blocks per row and column in memory, up to a whole number of units of the scan.
+    wide: u64
+    tall: u64
+    /// Blocks that hold real pixels: the only ones a scan of a single plane has.
+    real_wide: u64
+    real_tall: u64
+    h: u64
+    v: u64
+    /// 64 numbers per block, in zigzag order.
+    coefficients: Vec<i16>
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 fails { BadJpeg } {
+    if at + 2 > b.len() { fail BadJpeg {} }
+    (b[at].to_u64() << 8) | b[at + 1].to_u64()
+}
+
+/// For every possible next 16 bits: the symbol, and the length of its code above it.
+priv fn reading_table(counts: [u8], symbols: [u8]) -> Vec<u16> fails { BadJpeg } {
+    let out: Vec<u16> = Vec.filled(65_536, 0)
+    let at: u64 = 0
+    let k: u64 = 0
+    for length in 1..17 {
+        for _ in 0..counts[length - 1].to_u64() {
+            let span: u64 = 1 << (16 - length)
+            if at + span > 65_536 || k >= symbols.len() { fail BadJpeg {} }
+            for i in at..at + span { out[i] = (length << 8).to_u16() | symbols[k].to_u16() }
+            at += span
+            k += 1
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Reader { at: u64 = 0, bits: u64 = 0, count: u64 = 0 }
+
+/// Leaves at least 32 bits ready. After the end of the data it reads zeros.
+@inline(always)
+priv fn fill(mut r: Reader, data: [u8]) {
+    while r.count <= 56 {
+        let b: u64 = if r.at < data.len() { data[r.at].to_u64() } else { 0 }
+        r.bits = r.bits | (b << (56 - r.count))
+        r.at += 1
+        r.count += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn take(mut r: Reader, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = r.bits >> (64 - n)
+    r.bits = r.bits << n
+    r.count -= n
+    v
+}
+
+@inline(always)
+priv fn symbol(mut r: Reader, table: [u16]) -> u64 fails { BadJpeg } {
+    let e = table[r.bits >> 48].to_u64()
+    if e == 0 { fail BadJpeg {} }
+    let _ = take(mut r, e >> 8)
+    e & 255
+}
+
+/// The JPEG way of writing a signed number in `n` bits.
+@inline(always)
+priv fn signed(v: u64, n: u64) -> i64 {
+    if n == 0 { return 0 }
+    if v < (1 << (n - 1)) { v.to_i64() - (1 << n).to_i64() + 1 } else { v.to_i64() }
+}
+
+priv fn read_block(mut r: Reader, data: [u8], dc: [u16], ac: [u16], mut last: i64, mut out: [i16]) fails { BadJpeg } {
+    fill(mut r, data)
+    let n = symbol(mut r, dc)?
+    if n > 15 { fail BadJpeg {} }
+    last += signed(take(mut r, n), n)
+    out[0] = last.to_i16()
+    let k: u64 = 1
+    while k < 64 {
+        fill(mut r, data)
+        let s = symbol(mut r, ac)?
+        let size = s & 15
+        if size == 0 {
+            if s != 0xF0 { return }
+            k += 16
+            continue
+        }
+        k += s >> 4
+        if k > 63 { fail BadJpeg {} }
+        out[k] = signed(take(mut r, size), size).to_i16()
+        k += 1
+    }
+}
+
+/// A symbol with the bits that follow it: symbol in the low 8 bits, how many bits in the next 8,
+/// and the bits themselves above.
+@inline(always)
+priv fn token(symbol: u64, bits: u64, n: u64) -> u32 { (symbol | (n << 8) | (bits << 16)).to_u32() }
+
+@inline(always)
+priv fn size_of(v: i64) -> u64 {
+    let m: u64 = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+    64 - m.leading_zeros()
+}
+
+@inline(always)
+priv fn bits_of(v: i64, n: u64) -> u64 { if v < 0 { (v + (1 << n).to_i64() - 1).to_u64() } else { v.to_u64() } }
+
+/// The shortest codes for these symbols, none longer than 16 bits (T.81 annex K.2).
+pub fn best_table(tokens: [u32]) -> (Vec<u8>, Vec<u8>) {
+    let freq: Vec<u64> = Vec.filled(257, 0)
+    for t in tokens { freq[(t & 255).to_u64()] += 1 }
+    // A made-up symbol keeps the code of all ones free, as the standard asks.
+    freq[256] = 1
+    let length: Vec<u64> = Vec.filled(257, 0)
+    let next: Vec<u64> = Vec.filled(257, 999)
+    loop {
+        let a: u64 = 999
+        let b: u64 = 999
+        for i in 0..257 {
+            if freq[i] == 0 { continue }
+            if a == 999 || freq[i] <= freq[a] {
+                b = a
+                a = i
+            } else if b == 999 || freq[i] <= freq[b] { b = i }
+        }
+        if b == 999 { break }
+        freq[a] += freq[b]
+        freq[b] = 0
+        length[a] += 1
+        let i = a
+        while next[i] != 999 {
+            i = next[i]
+            length[i] += 1
+        }
+        next[i] = b
+        i = b
+        length[i] += 1
+        while next[i] != 999 {
+            i = next[i]
+            length[i] += 1
+        }
+    }
+    let count: Vec<u64> = Vec.filled(258, 0)
+    for n in length { count[n] += 1 }
+    count[0] = 0
+    let n: u64 = 257
+    while n > 16 {
+        while count[n] > 0 {
+            let j = n - 2
+            while count[j] == 0 { j -= 1 }
+            count[n] -= 2
+            count[n - 1] += 1
+            count[j + 1] += 2
+            count[j] -= 1
+        }
+        n -= 1
+    }
+    while count[n] == 0 { n -= 1 }
+    count[n] -= 1
+    let counts: Vec<u8> = []
+    for i in 1..17 { counts.push(count[i].to_u8()) }
+    let symbols: Vec<u8> = []
+    for n in 1..258 {
+        for s in 0..256 {
+            if length[s] == n { symbols.push(s.to_u8()) }
+        }
+    }
+    (counts, symbols)
+}
+
+priv fn push16(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+/// Writes the table (`class_id` is 0x00 or 0x01 for the first number of blocks, 0x10 for the rest).
+priv fn push_table(mut out: Vec<u8>, class_id: u8, counts: [u8], symbols: [u8]) {
+    push16(mut out, 0xFFC4)
+    push16(mut out, 19 + symbols.len())
+    out.push(class_id)
+    out.push_bytes(counts)
+    out.push_bytes(symbols)
+}
+
+/// For each symbol: its code, and the length of it above.
+priv fn writing_table(counts: [u8], symbols: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    let code: u32 = 0
+    let k: u64 = 0
+    for n in 1..17 {
+        for _ in 0..counts[n - 1].to_u64() {
+            out[symbols[k].to_u64()] = code | (n.to_u32() << 16)
+            code += 1
+            k += 1
+        }
+        code = code << 1
+    }
+    out
+}
+
+/// Codes `tokens` with one table, or with two when `second` says so for each one.
+priv fn push_bits(mut out: Vec<u8>, tokens: [u32], first: [u32], second: [u32], uses_second: |u64| -> bool from {}) {
+    let bits: u64 = 0
+    let count: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let e = if uses_second(i) { second[(t & 255).to_u64()] } else { first[(t & 255).to_u64()] }
+        let extra = ((t >> 8) & 255).to_u64()
+        let n = (e >> 16).to_u64() + extra
+        bits = (bits << n) | ((e & 0xFFFF).to_u64() << extra) | (t >> 16).to_u64()
+        count += n
+        while count >= 8 {
+            count -= 8
+            let b = ((bits >> count) & 255).to_u8()
+            out.push(b)
+            if b == 255 { out.push(0) }
+        }
+        bits = bits & ((1 << count) - 1)
+    }
+    if count > 0 {
+        let b = (((bits << (8 - count)) | ((1 << (8 - count)) - 1)) & 255).to_u8()
+        out.push(b)
+        if b == 255 { out.push(0) }
+    }
+}
+
+/// The first number of every block of the three planes together, as differences.
+priv fn push_first_numbers(mut out: Vec<u8>, planes: [Plane]) {
+    let bright: Vec<u32> = []
+    let color: Vec<u32> = []
+    let all: Vec<u32> = []
+    let last: [i64; 3] = [0; 3]
+    let per_unit = planes[0].h * planes[0].v
+    for my in 0..planes[1].tall {
+        for mx in 0..planes[1].wide {
+            for p in 0..3 {
+                for y in 0..planes[p].v {
+                    for x in 0..planes[p].h {
+                        let at = ((my * planes[p].v + y) * planes[p].wide + mx * planes[p].h + x) * 64
+                        let v = planes[p].coefficients[at].to_i64()
+                        let d = v - last[p]
+                        last[p] = v
+                        let n = size_of(d)
+                        let t = token(n, bits_of(d, n), n)
+                        all.push(t)
+                        if p == 0 { bright.push(t) } else { color.push(t) }
+                    }
+                }
+            }
+        }
+    }
+    let (c0, s0) = best_table(bright)
+    let (c1, s1) = best_table(color)
+    push_table(mut out, 0x00, c0, s0)
+    push_table(mut out, 0x01, c1, s1)
+    push16(mut out, 0xFFDA)
+    push16(mut out, 12)
+    for b in [3u8, 1, 0x00, 2, 0x10, 3, 0x10, 0, 0, 0] { out.push(b) }
+    let unit = per_unit + 2
+    push_bits(mut out, all, writing_table(c0, s0), writing_table(c1, s1)) { i => i % unit >= per_unit }
+}
+
+priv fn end_run(mut tokens: Vec<u32>, mut run: u64) {
+    if run == 0 { return }
+    let n = 63 - run.leading_zeros()
+    tokens.push(token(n << 4, run - (1 << n), n))
+    run = 0
+}
+
+/// The numbers `from..=to` of every block of one plane.
+priv fn push_rest(mut out: Vec<u8>, plane: Plane, id: u8, from: u64, to: u64) {
+    let tokens: Vec<u32> = []
+    let run: u64 = 0
+    for y in 0..plane.real_tall {
+        for x in 0..plane.real_wide {
+            let start = (y * plane.wide + x) * 64
+            let block = plane.coefficients.view_of()[start..start + 64]
+            let zeros: u64 = 0
+            for k in from..to + 1 {
+                let v = block[k].to_i64()
+                if v == 0 {
+                    zeros += 1
+                    continue
+                }
+                end_run(mut tokens, mut run)
+                while zeros > 15 {
+                    tokens.push(token(0xF0, 0, 0))
+                    zeros -= 16
+                }
+                let n = size_of(v)
+                tokens.push(token((zeros << 4) | n, bits_of(v, n), n))
+                zeros = 0
+            }
+            if zeros > 0 {
+                run += 1
+                if run == 0x7FFF { end_run(mut tokens, mut run) }
+            }
+        }
+    }
+    end_run(mut tokens, mut run)
+    let (counts, symbols) = best_table(tokens)
+    push_table(mut out, 0x10, counts, symbols)
+    push16(mut out, 0xFFDA)
+    push16(mut out, 8)
+    for b in [1u8, id, 0x00, from.to_u8(), to.to_u8(), 0] { out.push(b) }
+    let codes = writing_table(counts, symbols)
+    push_bits(mut out, tokens, codes, codes) { _ => false }
+}
+
+priv fn up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// `extra` goes right after the header: the data of the original photo, already as JPEG segments.
+pub fn squeeze(jpeg: [u8], extra: [u8]) -> Vec<u8> fails { BadJpeg } {
+    let quants: Vec<u8> = []
+    let frame: Vec<u8> = []
+    let tables: Vec<Vec<u16>> = [[], [], [], []]
+    let at: u64 = 2
+    let data_at: u64 = 0
+    while data_at == 0 {
+        let marker = be16(jpeg, at)?
+        let len = be16(jpeg, at + 2)?
+        if len < 2 || at + 2 + len > jpeg.len() { fail BadJpeg {} }
+        let body = jpeg[at + 4..at + 2 + len]
+        match marker {
+            0xFFDB => { quants.push_bytes(jpeg[at..at + 2 + len]) }
+            0xFFC0 => { frame.push_bytes(body) }
+            0xFFC4 => {
+                if body.len() < 17 || body[0] & 0xEE != 0 { fail BadJpeg {} }
+                let place = (body[0] >> 3).to_u64() | (body[0] & 1).to_u64()
+                tables[place] = reading_table(body[1..17], body[17..])?
+            }
+            0xFFDA => { data_at = at + 2 + len }
+            _ => {}
+        }
+        at += 2 + len
+    }
+    if frame.len() != 15 || frame[5] != 3 { fail BadJpeg {} }
+    for t in tables { if t.is_empty() { fail BadJpeg {} } }
+    let height = be16(frame, 1)?
+    let width = be16(frame, 3)?
+    let hmax = (frame[7] >> 4).to_u64()
+    let vmax = (frame[7] & 15).to_u64()
+    if hmax == 0 || hmax > 2 || vmax != hmax || frame[10] != 0x11 || frame[13] != 0x11 { fail BadJpeg {} }
+    let units_wide = up(width, 8 * hmax)
+    let units_tall = up(height, 8 * vmax)
+    let planes: Vec<Plane> = []
+    for p in 0..3 {
+        let h: u64 = if p == 0 { hmax } else { 1 }
+        let v: u64 = if p == 0 { vmax } else { 1 }
+        planes.push(Plane {
+            wide: units_wide * h
+            tall: units_tall * v
+            real_wide: up(up(width * h, hmax), 8)
+            real_tall: up(up(height * v, vmax), 8)
+            h
+            v
+            coefficients: Vec.filled(units_wide * h * units_tall * v * 64, 0)
+        })
+    }
+    // Inside the data, 255 is always followed by a zero that does not count.
+    let data: Vec<u8> = Vec.with_capacity(jpeg.len() - data_at)
+    let i = data_at
+    while i < jpeg.len() {
+        let b = jpeg[i]
+        if b == 255 {
+            if i + 1 >= jpeg.len() || jpeg[i + 1] != 0 { break }
+            i += 1
+        }
+        data.push(b)
+        i += 1
+    }
+    let r = Reader {}
+    let last: [i64; 3] = [0; 3]
+    for my in 0..units_tall {
+        for mx in 0..units_wide {
+            for p in 0..3 {
+                let t: u64 = if p == 0 { 0 } else { 1 }
+                let v = planes[p].v
+                let h = planes[p].h
+                for y in 0..v {
+                    for x in 0..h {
+                        let start = ((my * v + y) * planes[p].wide + mx * h + x) * 64
+                        read_block(mut r, data, tables[t], tables[2 + t], mut last[p], mut planes[p].coefficients[start..start + 64])?
+                    }
+                }
+            }
+        }
+    }
+    if r.at > data.len() + 8 { fail BadJpeg {} }
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len())
+    push16(mut out, 0xFFD8)
+    out.push_bytes(extra)
+    out.push_bytes(quants)
+    push16(mut out, 0xFFC2)
+    push16(mut out, 17)
+    out.push_bytes(frame)
+    push_first_numbers(mut out, planes)
+    push_rest(mut out, planes[0], 1, 1, 5)
+    push_rest(mut out, planes[1], 2, 1, 63)
+    push_rest(mut out, planes[2], 3, 1, 63)
+    push_rest(mut out, planes[0], 1, 6, 63)
+    push16(mut out, 0xFFD9)
+    out
+}
