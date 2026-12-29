@@ -68,7 +68,7 @@ Several photos are done at once.
 
 ## Build
 
-With Blood 0.0.25 ([bloodup](https://github.com/gonzalogjuka/bloodup) installs it on Windows):
+With Blood 0.0.26 ([bloodup](https://github.com/gonzalogjuka/bloodup) installs it on Windows):
 
 ```
 blood test --engine native
