@@ -1,5 +1,7 @@
 # bshrink
 
+[![BloodPkg](https://bloodpkg.org/badge/gonzalogjuka/bshrink.svg)](https://bloodpkg.org/pkg/gonzalogjuka/bshrink/)
+
 Make a folder of photos take much less space, without losing the date, the place or the colors.
 Written in [Blood](https://github.com/anomalyco/blood).
 
