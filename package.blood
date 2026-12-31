@@ -2,7 +2,7 @@
 Package {
     name: "bshrink"
     version: "0.1.1"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     src: "src"
     entry: "bshrink.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
